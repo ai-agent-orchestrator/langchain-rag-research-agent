@@ -15,179 +15,89 @@
 
 <!-- PROJECT_EVOLUTION:END -->
 
-## Three-signal structure (2026-11-21)
-
-> **Sentence scores are built from three signals: golden-rule edge, similarity, and surprisal.** This repository only provides the slots and a plain weighted sum (`edge/signals.py`). Calibrated combinations, weights and gate values are not included; **further engine development continues privately.** Only structural changes will be reflected here.
-
-- `SurprisalScorer`: interface returning one information value per segment (e.g. mean -log p). `FakeSurprisalScorer` for tests.
-- `collect()`: aligns the three signals by segment and turns each into a within-document percentile (0-1).
-- `combine()`: plain weighted sum. **Weights have no defaults; callers must pass them.**
-
-## Design change, 2026-11-10: control flow moves onto LangGraph rails
-
-> **However precise the similarity search and golden rules are, a one-way LCEL chain or a fixed ReAct agent tangles the moment a research run needs 2–3 re-searches or error handling, and its token cost runs away. That is a problem of the path, not of the parts.**
-
-```text
-START → classify ──research──→ [ RAG node: search → evidence gate → answer ] ──route_by_cost_and_health──→ finish → END
-           │                                    ├──retry (transient failure, ≤ 3 loops)──→ RAG node
-           └──smalltalk──→ finish               └──kill (loop limit / cost limit / node error)──→ END
-```
-
-- **The RAG components are unchanged** and run as one isolated LangGraph node.
-- **Retries, branches, stops and cost limits are decided by edges and state**: pure-Python route functions, with counters accumulated in state.
-- New design decision **D13** and principle **P1** in [the design doc](docs/DESIGN.ko.md). Code: `rag/guardrail_graph.py`. Details: [below](#langgraph-guardrail-added-2026-11-10) and [docs/LANGGRAPH_GUARDRAIL.ko.md](docs/LANGGRAPH_GUARDRAIL.ko.md).
-- Not yet inside the rail: the E2 re-search loop still has its own retry budget (next step).
-
-## LangGraph research graph and swappable domain filters (added 2026-11-11)
-
-The guardrail now runs **route → local RAG → rule filter** with the filter as a plug-in, and research questions go through a
-**division-of-labour graph** instead of one "summarise everything" call.
-
-```text
-plan ─→ retrieve: base | pro | con | limits ─→ refine ─→ extract ─→ compare ─→ coverage ⇄ retrieve_gap (missing metric only)
-                                                                                   └─→ write ─→ verify ⇄ rewrite
-                                                                                                   └─→ finish (or partial report + "not verified" list)
-```
-
-| Piece | What it does | Code |
-| --- | --- | --- |
-| Domain filter contract | `check_input` / `verify` / `finalize`, registered by name; the graph shape never changes per domain | `guard/domain_filter.py` |
-| Research filter | blocks unsupported numbers, uncited or ungrounded sentences, lost causality, dropped conditions, one-sided reports, generic low-density text | `guard/research_filter.py` |
-| Guardrail gates | `screen` before RAG, `verify` after it; fixable issues regenerate within the loop/cost budget; text that keeps failing is never returned | `rag/guardrail_graph.py` |
-| Research graph | State with reducers (claims, metrics, relations, sources); every claim carries source id + character span, invented quotes are dropped; pro/con/limits retrieval; targeted re-search for missing metrics | `rag/research_graph.py`, `core/research.py` |
-| Cost model | each node records the tokens a model call would use; a token cap stops loops; the writer sees a compact State table, not raw documents | `rag/research_graph.py` |
-| Experiment board | configs × synthetic cases, Wilson intervals, cost–quality map, corpus-size break-even, run history | `scripts/research_eval.py`, `scripts/research_board.py` |
-
-Everything above is **rule-based (no model calls)**; model nodes (structured output, local Llama) plug into the same slots next.
-
-First measurement (synthetic, rule-based, *estimated* tokens ≈ chars/2; the baseline is "first sentence of each document", not an LLM):
-
-| | single-pass baseline | research graph (full) |
-| --- | --- | --- |
-| quality, compare set (6 cases) | 41% | 97% |
-| quality, confirm set (3 cases, run once) | 32% | 96% |
-| tokens with +0 / +10 / +60 background docs per case | 452 / 1,788 / 8,438 | 759 / 1,324 / 1,405 |
-
-Loops cost more on small inputs; retrieval wins once the corpus grows (break-even near +10 documents here). More noise also lowers the
-graph's quality (97% → 84%), which is the next thing to fix. Small synthetic samples: tendencies, not proof.
-
-Design: [RESEARCH_GRAPH_DESIGN.ko.md](docs/RESEARCH_GRAPH_DESIGN.ko.md) (decisions in 9, cost optimisation in 10) ·
-filters: [DOMAIN_FILTERS.ko.md](docs/DOMAIN_FILTERS.ko.md) (research now; legal, medical, local administration next) ·
-how to run and read the board: [RESEARCH_EVAL.ko.md](docs/RESEARCH_EVAL.ko.md).
-
-**A reusable search and brief-building module: hybrid retrieval, an edge-preserving "equalizer", and a LangGraph pipeline that keeps an author's original ideas intact when a long draft is shrunk for a small local model.**
-
-[한국어 README](README.ko.md) · [Design (ko)](docs/DESIGN.ko.md) · [Design review](docs/DESIGN_REVIEW.ko.md) · [Study guide (dark PDF)](docs/EQUALIZER_STUDY_DARK.pdf)
-
-![Architecture overview](docs/diagrams/01-architecture-overview.en.png)
-
-## Why
-
-A 30–40 page brainstorming draft mixes **edge sentences** (an original hypothesis, a concrete number, a cause-and-effect, a constraint) with **cliché sentences** (textbook generalities). Feeding the draft whole into a small model hits the context window, the model tends to under-use the middle of long inputs, and summaries drift toward the most common phrasing, so the edge is the first thing lost.
-
-This module sits in front of the model. It splits the draft by structure, retrieves with keywords and meaning, scores each segment for originality, protects what must never be dropped, and trims to the model's budget, **without silently truncating**.
-
-## The Edge Equalizer (working name): two knobs
-
-![Two knobs](docs/diagrams/03-two-knobs.en.png)
-
-| Knob | Meaning | High | Low |
-| --- | --- | --- | --- |
-| 1. Spear: similarity threshold | how wide the candidate net is | precise, fact-focused | broad exploration |
-| 2. Shield: golden-rule edge weight `w` | how strongly original edges are kept | extract-only, clichés cut, golden phrases first | readable ontology-ordered summary |
-
-`final_score = (1 − w) · rerank_relevance + w · edge_score`
-
-| Preset | Spear | Shield | Use |
-| --- | --- | --- | --- |
-| Litigation / evidence strike | High | High | find exact facts, preserve subtle detail |
-| Knowledge work / AI research | Low | High | explore widely, keep the author's own ideas |
-| Legal lookup (proposed) | High | Mid | precise sources, key citations protected |
-| General summary (proposed) | Low | Low | light reading |
-
-Everything that is not a knob (token budget, protection rules, score weights, diet order) is a **versioned fixed configuration**, so a result can always be explained.
-
-Design decisions made in review (details in [DESIGN_REVIEW](docs/DESIGN_REVIEW.ko.md)):
-- The similarity threshold is **calibrated per embedding model on a golden set**, not fixed at 0.85. Measured E5 scores sit in a narrow band (lowest correct top-1 = 0.787).
-- A **protected-candidate path** lets golden-keyword and constraint segments bypass knob 1, so the two knobs are genuinely independent.
-- A reranker only measures relevance; **cliché removal is done by a separate edge score** (rarity, golden phrase, concreteness, causal markers, ontology priority, cliché penalty).
-- Claims are *measured*: "protected-item drop = 0" and golden-edge recall (n / total), not "zero loss".
-
 ## Pipeline
 
-LangGraph nodes: `Guard_Input → Chunk_Ingest → Retrieve / Protected_Pick → Edge_Filter → Token_Check ⇄ Token_Diet → Final_Synthesize → Output_Check`.
-
-![Search half](docs/diagrams/02a-graph-search.en.png)
-![Token diet half](docs/diagrams/02b-graph-diet.en.png)
-
-- Hybrid retrieval: BM25/TF-IDF + local multilingual E5 vectors fused by RRF, top 30, local reranker (BGE by default).
-- Ontology (5 classes): `Core_Hypothesis`, `Tech_Architecture`, `Market_Positioning`, `Constraint_Guardrail`, `Action_Item` (+ internal `Unclassified`, never deleted). The parser labels with offsets and never rewrites text.
-- Causal links (`causes`, `supports`, `contradicts`, `supersedes`) so a superseded decision never ranks above the current one.
-- Token Diet removes unprotected segments in a fixed order. If only protected items exceed the budget it **stops with `BUDGET_PROTECTED_OVERFLOW`** instead of cutting.
-- No evidence means **zero generation calls**.
-
-## LangGraph guardrail (added 2026-11-10)
-
-However precise the similarity search and golden rules are, if they move through a one-way LCEL chain or a fixed ReAct agent, a research run with 2-3 re-searches and error handling gets tangled and its token cost is uncontrolled. **Control flow now lives on LangGraph rails as a design principle** (design doc D13, P1).
-
-The RAG pipeline is unchanged and runs as one isolated node inside an outer `StateGraph`. Retries, branches, stops and cost limits are decided by edges and state, not inside the pipeline.
+**LangChain으로 검색·브리프 모듈을 연결하고, LangGraph로 상태·분기·재시도·중단을 제어하는 Python RAG·리서치 도구입니다.** 문서에서 근거를 검색하고, 보호할 정보와 예산을 반영한 추출 브리프를 만듭니다.
 
 ```text
-START → classify ──research──→ rag ──route_by_cost_and_health──→ finish → END
-           │                    ├──retry (transient failure)──→ rag
-           └──smalltalk──→ finish └──kill (loops / cost / node error)──→ kill → END
+Guard_Input → Chunk_Ingest → Retrieve / Protected_Pick → Edge_Filter
+            → Token_Check ⇄ Token_Diet → Final_Synthesize → Output_Check
 ```
 
-- **Gate 1, `classify`**: only "research" requests reach the RAG node. The default router is rule-based and sends nothing anywhere. `structured_router()` uses `with_structured_output(RouteDecision)` and only ever sees masked text.
-- **Main node, `rag`**: `GuidancePipeline.ainvoke` (search → evidence gate → DTO → answer), with its own input policy, masking and "no evidence = zero generation" rule.
-- **Gate 2, `route_by_cost_and_health`**: pure Python. It retries only transient failures (retrieval outage, worker capacity, inference timeout) up to `max_loops` (default 3), and kills the session on a node error or when estimated cost units exceed `max_cost` (default 15).
-- No tracing upload: every run is wrapped in `serving_trace_guard()`. The graph state holds counters and codes, never request text or exception messages.
-- HTTP mapping without a web framework (`rag/http_mapping.py`): retrieval outage → 503 `RETRIEVAL_UNAVAILABLE`, a guardrail stop on limits → 503 `GUARDRAIL_STOPPED`, a policy block stays a 200 answer.
+위는 기능 흐름입니다. 현재 추출 서브그래프의 실제 노드명은 `prepare → guard_input → chunk_and_label → score → select → diet → compose_and_check`입니다. `Final_Synthesize`는 현재 경로에서 **원문 추출·조립**이며 LLM 생성 호출이 아닙니다. [구현](src/rag_research_agent/rag/equalizer_graph.py) · [단계 함수](src/rag_research_agent/rag/stages.py)
 
-Code: `rag/guardrail_graph.py`. Design and usage: [docs/LANGGRAPH_GUARDRAIL.ko.md](docs/LANGGRAPH_GUARDRAIL.ko.md).
+| 연결 계층 | 실제 구현과 역할 |
+|---|---|
+| **LangChain** | `LibraryRetriever`가 출처·점수·순위를 포함한 `Document`를 반환합니다. `EqualizerRunnable`, `library_brief_tool`, `make_research_chain`으로 Retriever·Runnable·Tool·LCEL 연결을 제공합니다. [어댑터 코드](src/rag_research_agent/rag/lc_adapters.py) |
+| **LangGraph: 추출 파이프라인** | `StateGraph`로 단계를 조립하고 완료·차단 상태에서는 조기 종료합니다. `Parts`로 점수·분류·감량·조립 부품을 교체합니다. [서브그래프](src/rag_research_agent/rag/equalizer_graph.py) |
+| **LangGraph: RAG 가드레일** | 요청 분류→입력 검사→RAG→출력 검증을 연결합니다. State와 조건부 엣지가 일시 장애 재시도·횟수/비용 한도·중단을 결정합니다. [가드레일 그래프](src/rag_research_agent/rag/guardrail_graph.py) |
+| **LangGraph: 리서치 분업** | 계획→기본·찬성·반대·한계 검색→정제·추출·비교→누락 근거 재검색→작성·검증으로 나눕니다. 출처와 문자 구간을 보존하고, 재검색·재작성·추정 토큰 예산에 한도를 둡니다. 현재 기본 노드는 규칙 기반입니다. [리서치 그래프](src/rag_research_agent/rag/research_graph.py) |
 
-## Security and privacy
+```text
+plan → retrieve(base / pro / con / limits) → refine → extract → compare
+     → coverage ⇄ retrieve_gap → write ⇄ verify → finish
+```
 
-- **Local by default**: embeddings, reranker and generator run on the device; external providers sit behind interfaces and are opt-in per run, and forbidden in the litigation preset.
-- **Masking and input policy are shared** with the security actions of [legal-intake-fastapi-lab](https://github.com/ai-agent-orchestrator/legal-intake-fastapi-lab) (canonical there). This repository defines the protocol and a fake implementation for tests.
-- Instruction block and data block are separated; indirect-injection checks run per segment; output is rejected if it adds numbers, dates or IDs not in the source, or cites a source ID that was not supplied.
-- LangSmith tracing is **off in serving code** and only used for evaluation on synthetic or masked data with an allow-listed field set.
-- This public repository holds **synthetic data only**.
+## 재사용 가능한 모듈
 
-## Open-source models (Llama and others)
+패키지는 `src/rag_research_agent/`입니다. 검색·저장·보안·점수·조립 부품을 인터페이스로 분리하고 `rag` 계층에서 조립합니다. 아래는 현재 `main`의 코드 기준이며, 모듈의 존재가 실제 모델 품질 검증 완료를 뜻하지는 않습니다.
 
-The generator, embedder and reranker are interfaces, so a local model can be swapped without touching the engine. The expected quality gain comes from better *input* (budget-fit, edge-first, extract-only, source-tagged), not from a bigger model; it is a hypothesis to be measured against five baselines (head cut, char-chunk RAG, model-direct, optional Claude-direct, this pipeline) using golden-edge recall. Qwen-family models are excluded from the default scope pending an owner decision.
+| 모듈 | 재사용할 기능 | 코드·연결 문서 |
+|---|---|---|
+| **LangChain 어댑터** | Retriever·Runnable·Tool·LCEL 체인 | [lc_adapters.py](src/rag_research_agent/rag/lc_adapters.py) · [다른 프로젝트에 연결](docs/ATTACH.ko.md) |
+| **LangGraph 조립** | 추출 서브그래프, RAG 재시도·중단, 리서치 분업 | [equalizer_graph.py](src/rag_research_agent/rag/equalizer_graph.py) · [guardrail_graph.py](src/rag_research_agent/rag/guardrail_graph.py) · [research_graph.py](src/rag_research_agent/rag/research_graph.py) |
+| **입력·문서 분할** | 텍스트·Markdown·선택적 PDF/DOCX 입력, 문장·문단·토큰 구간 분할 | [ingest](src/rag_research_agent/ingest) |
+| **문서 서재·저장소** | 로컬 문서 색인·증분 반영·검색, Chroma 저장 어댑터 | [library.py](src/rag_research_agent/rag/library.py) · [chroma_store.py](src/rag_research_agent/store/chroma_store.py) |
+| **임베딩·검색** | 임베더 교체, 키워드·벡터 하이브리드 검색, 근거 게이트·다양성·장애 차단 | [embed](src/rag_research_agent/embed) · [retrieve](src/rag_research_agent/retrieve) |
+| **온톨로지·인과 관계** | 규칙 기반 분류와 `causes / supports / contradicts / supersedes` 관계 | [ontology](src/rag_research_agent/ontology) |
+| **엣지 점수·보호 구간** | 골든룰·집중 키워드·보호 문장 선택, 엣지·유사도·놀람도 세 신호 인터페이스 | [edge](src/rag_research_agent/edge) · [세 신호 공개 범위](docs/SIGNALS_STRUCTURE_2026-11-21.md) |
+| **프로필·예산·감량** | 프로필 설정, 유사도/보존 가중치, 비보호 구간 감량; 보호 구간만으로 예산을 넘으면 중단 | [profile.py](src/rag_research_agent/rag/profile.py) · [knobs](src/rag_research_agent/knobs) · [diet](src/rag_research_agent/diet) |
+| **추출 조립·출력 검사** | 원문 기반 브리프, 숫자·ID 검사, 수치 표 구성 | [compose](src/rag_research_agent/compose) · [brief.py](src/rag_research_agent/rag/brief.py) |
+| **보안·도메인 필터** | 입력/출력 검사, 공통 보안 패키지 어댑터, 연구용 근거·인용·인과·조건 검증 | [guard](src/rag_research_agent/guard) · [도메인 필터 설계](docs/DOMAIN_FILTERS.ko.md) |
+| **관측·평가** | 서비스 원격 tracing 차단, 로컬 실행 기록, 골든셋·설정 비교·리서치 평가 보드 | [observe](src/rag_research_agent/observe) · [평가 실행 방법](docs/RESEARCH_EVAL.ko.md) |
 
-## What is measured, what is not
+## 빠른 시작
 
-| Item | Status | Basis |
-| --- | --- | --- |
-| E5 + memvid retrieval | **measured** | synthetic 10 docs / 30 chunks: Hit@1 keyword 12/14, vector 14/14 on the compare set; 5/6 vs 6/6 on the confirm set; query embedding ≈ 0.18–0.20 s on CPU, search < 2 ms |
-| Brief prototype (Draft PR) | **prototype** | fake embedder, 41.6 synthetic pages: recall head-cut 0.0, BM25 0.467, vector 0.445, hybrid 0.943 |
-| Ontology parser, two knobs, edge score, protected path, Token Diet | design | review complete, not implemented |
-| Research graph vs single-pass baseline | **measured (synthetic, rule-based)** | 9 synthetic cases: quality 41% → 97% (compare), 32% → 96% (confirm); estimated tokens, baseline is not an LLM |
-| Real Llama/Qwen summary quality | not run | planned in M5 |
+Python 3.12 이상에서 저장소 루트 기준으로 실행합니다.
 
-Synthetic, small samples: tendencies, not proof.
+```powershell
+python -m pip install -e .
+rra profiles
+rra brief --profile research --text "Synthetic note: the review is scheduled for Friday." --budget 600
+```
 
-## Where it can be reused
+LangChain·LangGraph 및 Chroma를 연결할 때는 선택 의존성을 설치합니다.
 
-![Use cases](docs/diagrams/08-use-cases.en.png)
+```powershell
+python -m pip install -e ".[chroma,embeddings,langchain]"
+```
 
-Research tool (Draft to Done), public case-law and statute lookup for Legal Intake, clinician-side lookup over consultation notes, paper and spec search. The last two are the most sensitive and need legal and clinical review, local-only operation, no diagnosis or legal-judgment generation, and synthetic-only development. See the study guide.
+`brief`는 LLM을 호출하지 않는 추출 처리이며 `--budget`은 **문자 예산**입니다. 결과는 기본 `.runs/` 아래의 `brief.md`, `trace.json`, `input.txt`에 저장됩니다. PDF/DOCX는 `.[pdf,docx]`가 필요합니다. 실제 임베딩 모델은 [모델 준비 문서](docs/MODELS.ko.md)를 따라 별도로 준비합니다. [CLI 사용법](docs/PROTOTYPE_CLI.ko.md)
 
-## Related repositories
+## 현재 구현 범위와 한계
 
-| Repository | Role |
-| --- | --- |
-| [legal-intake-fastapi-lab](https://github.com/ai-agent-orchestrator/legal-intake-fastapi-lab) | original intake design, 9 security actions, marketing hardening (≤ 11 APIs); owns masking |
-| [spring-fastapi-async-refactor](https://github.com/ai-agent-orchestrator/spring-fastapi-async-refactor) | Spring Boot control plane + FastAPI + memvid hybrid (moving from this repo) |
-| [ai-multi-agent-orchestration](https://github.com/ai-agent-orchestrator/ai-multi-agent-orchestration) | hub: the two multi-agent systems and the research harness |
+- **Chroma가 개발 기본값**입니다. memvid는 문서화된 Windows 환경의 쓰기 테스트가 불안정하여 기본 경로에서 제외했고, 기존 어댑터·시험은 보존합니다. [저장소 결정](docs/DECISION_STORE_CHROMA_2026-11-10.md)
+- 추출 브리프·LangChain 어댑터·LangGraph 그래프·규칙 필터 코드가 있습니다. 일부 기본 부품은 fake 또는 규칙 기반이며, 실제 모델 연결·품질 평가는 별도로 확인해야 합니다.
+- 리서치 그래프의 토큰 비용은 모델 호출을 가정한 **추정치**입니다. 합성 데이터·fake·규칙 기반 시험 결과로 실제 모델 품질이나 비용 절감을 입증하지 않습니다.
+- 세 신호 결합은 호출자가 가중치를 지정하는 단순 가중합 구조입니다. 보정된 결합·가중치·게이트와 후속 엔진 개발은 비공개입니다.
+- 합성 데이터로 개발하고, 서비스 실행의 원격 tracing을 차단합니다. 별도로 구성한 상위 체인도 `serving_trace_guard()` 적용이 필요합니다. [연결·tracing 지침](docs/ATTACH.ko.md)
 
-## Roadmap
+## 브랜치 9개 정리
 
-M0–M1 package skeleton and retrieval, reproduce the B02b result here · M2 embedding-model comparison on a golden set · M3–M4 shared security, graph and tracing, zero-egress tests · **M5 Equalizer core (ontology parser, two knobs, edge score, protected path, Token Diet) evaluated with a real local model** · M6 research-tool shadow run · M7 legal-lookup pilot on public, synthetic data.
+**확인 기준: 2026-12-02, `main`의 `e264601` 및 원격 브랜치 9개.** 각 브랜치의 커밋·변경 파일·보고서를 확인했습니다. ‘고유 커밋’은 이 기준 `main`에 없는 커밋 수이며, 아래 비교는 이후 변경에 따라 달라질 수 있습니다. [전체 브랜치](https://github.com/ai-agent-orchestrator/langchain-rag-research-agent/branches)
 
-## Documents
+| 브랜치 | 핵심 내용 | 기준 `main`과의 관계 |
+|---|---|---|
+| [**main**](https://github.com/ai-agent-orchestrator/langchain-rag-research-agent/tree/main) | 현재 공개 통합본. Chroma 기반 문서 서재·추출 브리프·LangChain 어댑터·LangGraph 가드레일/리서치·세 신호 구조를 포함합니다. | 사용·개발 내용 확인의 기준 |
+| [**claude/fix-mermaid-2**](https://github.com/ai-agent-orchestrator/langchain-rag-research-agent/tree/claude/fix-mermaid-2) | 한글·영문 README의 Mermaid 선·엣지 라벨 대비를 밝은 테마에 맞게 수정한 초기 문서 브랜치입니다. | 고유 1개; 기능 확장 아님 |
+| [**claude/git-common-rule**](https://github.com/ai-agent-orchestrator/langchain-rag-research-agent/tree/claude/git-common-rule) | `CLAUDE.md`에 문서·코드의 Git 반영 절차와 승인 경계를 추가했습니다. | 고유 0개; 병합됨 |
+| [**claude/module-design**](https://github.com/ai-agent-orchestrator/langchain-rag-research-agent/tree/claude/module-design) | 재사용 모듈 설계 v0.2, 구성·로드맵 그림, 개발→사용→학습→재설계 일정, 골든셋·임베딩 학습 계획입니다. 프로토타입 코드는 분리한 설계 중심 브랜치입니다. | 고유 7개; 현재 구현의 정본이 아닌 초기 설계 이력 |
+| [**claude/prototype-m0**](https://github.com/ai-agent-orchestrator/langchain-rag-research-agent/tree/claude/prototype-m0) | 구 패키지의 긴 입력 브리핑 실험, 임베더 비교 스크립트, 20문항 골든셋·fake 결과를 담은 초기 프로토타입입니다. | 고유 3개; fake 결과와 실제 모델 성능은 구분 |
+| [**claude/remove-internal-specs**](https://github.com/ai-agent-orchestrator/langchain-rag-research-agent/tree/claude/remove-internal-specs) | 내부 `nightcoder_specs` 개발 큐·실행 스크립트와 학습 HTML을 공개 저장소에서 제거했습니다. | 고유 0개; 병합됨 |
+| [**claude/three-signal-structure-1121**](https://github.com/ai-agent-orchestrator/langchain-rag-research-agent/tree/claude/three-signal-structure-1121) | `SurprisalScorer`, 세그먼트별 세 신호 정렬·백분위 변환·명시적 가중합과 시험 6개를 추가했습니다. 보정값은 포함하지 않습니다. | 고유 0개; 병합됨 |
+| [**feat/m0-skeleton**](https://github.com/ai-agent-orchestrator/langchain-rag-research-agent/tree/feat/m0-skeleton) | Windows 이벤트 루프의 내부 연결을 네트워크 차단 fixture가 막은 기준선 실패를 기록했습니다. **구현 착수 전 중단 기록**이며 M0 완료 브랜치가 아닙니다. | 고유 1개; [중단 보고서](https://github.com/ai-agent-orchestrator/langchain-rag-research-agent/blob/feat/m0-skeleton/docs/M0_BASELINE_BLOCKER_2026-11-09.md) |
+| [**feat/p1-cli-sources-2026-11-09**](https://github.com/ai-agent-orchestrator/langchain-rag-research-agent/tree/feat/p1-cli-sources-2026-11-09) | CLI·입력 소스 개발 착수 시 기준선 시험 장애를 보고했습니다. **P1 구현 완료가 아닌 차단 원인 보고**입니다. | 고유 1개; [기준선 보고서](https://github.com/ai-agent-orchestrator/langchain-rag-research-agent/blob/feat/p1-cli-sources-2026-11-09/docs/P1_REPORT_2026-11-09.md) |
 
-[RESEARCH_GRAPH_DESIGN.ko.md](docs/RESEARCH_GRAPH_DESIGN.ko.md) · [DOMAIN_FILTERS.ko.md](docs/DOMAIN_FILTERS.ko.md) · [RESEARCH_EVAL.ko.md](docs/RESEARCH_EVAL.ko.md) · [LANGGRAPH_GUARDRAIL.ko.md](docs/LANGGRAPH_GUARDRAIL.ko.md) · [DESIGN_REVIEW.ko.md](docs/DESIGN_REVIEW.ko.md) · [MODULE_DESIGN.ko.md](docs/MODULE_DESIGN.ko.md) · [Study guide PDF](docs/EQUALIZER_STUDY_DARK.pdf) · [diagram sources](docs/diagrams) · [legacy hybrid README](docs/legacy)
+## 상세 문서
+
+[연결 방법](docs/ATTACH.ko.md) · [CLI](docs/PROTOTYPE_CLI.ko.md) · [설계 결정](docs/DESIGN.ko.md) · [리서치 그래프](docs/RESEARCH_GRAPH_DESIGN.ko.md) · [가드레일](docs/LANGGRAPH_GUARDRAIL.ko.md) · [평가](docs/RESEARCH_EVAL.ko.md)
