@@ -19,6 +19,42 @@
 
 **LangChain으로 검색·브리프 모듈을 연결하고, LangGraph로 상태·분기·재시도·중단을 제어하는 Python RAG·리서치 도구입니다.** 문서에서 근거를 검색하고, 보호할 정보와 예산을 반영한 추출 브리프를 만듭니다.
 
+### 핵심 흐름도: LangGraph 리서치 분업
+
+```mermaid
+flowchart TD
+    S(["질문 + 체크리스트"]) --> P["plan<br/>조사 계획·필요 지표"]
+    P --> R["retrieve<br/>기본·찬성·반대·한계 검색"]
+    R --> REF["refine<br/>검색 결과 정제"]
+    REF --> EX["extract<br/>주장·수치·인과·조건 추출<br/>출처 ID + 문자 구간 보존"]
+    EX --> CMP["compare<br/>근거 비교"]
+    CMP --> COV{"coverage<br/>누락 근거·반대 근거 확인"}
+    COV -->|"누락·예산과 횟수 여유"| GAP["retrieve_gap<br/>부족한 지표만 재검색"]
+    GAP --> REF
+    COV -->|"반대 근거 필수·없음"| STOP["stop_no_con<br/>추가 근거 요청"]
+    COV -->|"작성 진행"| W["write<br/>구조화된 근거로 초안 작성"]
+    W --> V{"verify<br/>인용·수치·인과·조건·균형"}
+    V -->|"근거 누락·재검색 가능"| GAP
+    V -->|"표현 문제·재작성 가능"| RW["rewrite<br/>검증 피드백 반영"]
+    RW --> W
+    V -->|"통과 또는 한도 도달"| F(["END<br/>초안 + 검증 코드·실행 기록"])
+    STOP --> F
+    classDef work fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
+    classDef gate fill:#fef3c7,stroke:#d97706,color:#78350f
+    classDef retry fill:#ede9fe,stroke:#7c3aed,color:#3b0764
+    classDef stop fill:#fee2e2,stroke:#dc2626,color:#7f1d1d
+    classDef result fill:#dcfce7,stroke:#16a34a,color:#14532d
+    class P,R,REF,EX,CMP,W work
+    class COV,V gate
+    class GAP,RW retry
+    class STOP stop
+    class S,F result
+```
+
+현재 규칙 기반 구현의 흐름입니다. 재검색·재작성은 횟수와 추정 토큰 예산 안에서 수행하며, 한도 도달 시에는 검증 코드와 함께 종료합니다. [크게 보기·상세 그래프](docs/diagrams/implemented-graphs.md#리서치-분업)
+
+### 추출 브리프와 연결 계층
+
 ```text
 Guard_Input → Chunk_Ingest → Retrieve / Protected_Pick → Edge_Filter
             → Token_Check ⇄ Token_Diet → Final_Synthesize → Output_Check
@@ -28,15 +64,10 @@ Guard_Input → Chunk_Ingest → Retrieve / Protected_Pick → Edge_Filter
 
 | 연결 계층 | 실제 구현과 역할 |
 |---|---|
-| **LangChain** | `LibraryRetriever`가 출처·점수·순위를 포함한 `Document`를 반환합니다. `EqualizerRunnable`, `library_brief_tool`, `make_research_chain`으로 Retriever·Runnable·Tool·LCEL 연결을 제공합니다. [어댑터 코드](src/rag_research_agent/rag/lc_adapters.py) |
-| **LangGraph: 추출 파이프라인** | `StateGraph`로 단계를 조립하고 완료·차단 상태에서는 조기 종료합니다. `Parts`로 점수·분류·감량·조립 부품을 교체합니다. [서브그래프](src/rag_research_agent/rag/equalizer_graph.py) |
-| **LangGraph: RAG 가드레일** | 요청 분류→입력 검사→RAG→출력 검증을 연결합니다. State와 조건부 엣지가 일시 장애 재시도·횟수/비용 한도·중단을 결정합니다. [가드레일 그래프](src/rag_research_agent/rag/guardrail_graph.py) |
-| **LangGraph: 리서치 분업** | 계획→기본·찬성·반대·한계 검색→정제·추출·비교→누락 근거 재검색→작성·검증으로 나눕니다. 출처와 문자 구간을 보존하고, 재검색·재작성·추정 토큰 예산에 한도를 둡니다. 현재 기본 노드는 규칙 기반입니다. [리서치 그래프](src/rag_research_agent/rag/research_graph.py) |
-
-```text
-plan → retrieve(base / pro / con / limits) → refine → extract → compare
-     → coverage ⇄ retrieve_gap → write ⇄ verify → finish
-```
+| **LangChain** | `LibraryRetriever`가 출처·점수·순위를 포함한 `Document`를 반환합니다. `EqualizerRunnable`, `library_brief_tool`, `make_research_chain`으로 Retriever·Runnable·Tool·LCEL 연결을 제공합니다. [연결 흐름도 보기](docs/diagrams/implemented-graphs.md#langchain-연결) |
+| **LangGraph: 추출 파이프라인** | `StateGraph`로 단계를 조립하고 완료·차단 상태에서는 조기 종료합니다. `Parts`로 점수·분류·감량·조립 부품을 교체합니다. [추출 그래프 보기](docs/diagrams/implemented-graphs.md#추출-파이프라인) |
+| **LangGraph: RAG 가드레일** | 요청 분류→입력 검사→RAG→출력 검증을 연결합니다. State와 조건부 엣지가 일시 장애 재시도·횟수/비용 한도·중단을 결정합니다. [가드레일 그래프 보기](docs/diagrams/implemented-graphs.md#rag-가드레일) |
+| **LangGraph: 리서치 분업** | 계획→기본·찬성·반대·한계 검색→정제·추출·비교→누락 근거 재검색→작성·검증으로 나눕니다. 출처와 문자 구간을 보존하고, 재검색·재작성·추정 토큰 예산에 한도를 둡니다. 현재 기본 노드는 규칙 기반입니다. [리서치 그래프 보기](docs/diagrams/implemented-graphs.md#리서치-분업) |
 
 ## 재사용 가능한 모듈
 
